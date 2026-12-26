@@ -30,7 +30,22 @@ const CORS = {
 // --- Vigia: o servidor testa os modelos sozinho, em ciclos, e guarda o resultado ---
 // Abre /watch para ver. A pagina recarrega-se sozinha e mantem o servico acordado.
 const KIMI_MODEL = "moonshotai/kimi-k3.1-pro";
-const WATCH_MODELS = [KIMI_MODEL, "z-ai/glm-5.3-flash", "minimaxai/minimax-m3.1-flash"];
+// O primeiro e o controlo: ja sabemos que funciona. Os outros sao candidatos.
+// kimi, glm, minimax e stepfun estao quebrados do lado da NVIDIA, mas ficam aqui para ver se voltam.
+const WATCH_MODELS = [
+  "nvidia/nemotron-3.5-lightning-30b-a3b",
+  KIMI_MODEL,
+  "z-ai/glm-5.3-flash",
+  "minimaxai/minimax-m3.1-flash",
+  "stepfun-ai/step-5-preview",
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  "qwen/qwen4-35b-a3b",
+  "thinkingmachines/inkling-2-mini",
+  "thinkingmachines/inkling-2-small",
+  "google/gemma-3-12b-it",
+  "poolside/laguna-xs-2.1",
+];
 const WATCH_EVERY_MS = 10 * 60 * 1000; // um ciclo a cada 10 minutos
 const watchState = { running: false, lastRun: 0, kimiOk: false, results: [], history: [] };
 
