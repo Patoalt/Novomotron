@@ -1,23 +1,16 @@
 // Small relay: Janitor AI (browser) -> this server -> NVIDIA NIM API.
-// NVIDIA sends no CORS headers, so the browser cannot call it directly.
-// This server adds the CORS headers and passes the request through, including streamed replies.
-//
-// The NVIDIA call uses node:https (HTTP/1.1) on purpose.
-// Node's fetch (undici) sometimes negotiates HTTP/2 with NVIDIA and then hangs
-// with "UND_ERR_HEADERS_TIMEOUT HTTP/2". HTTP/1.1 does not have that problem.
-
 import http from "node:http";
 import https from "node:https";
 import dns from "node:dns";
 
-// Some hosts (cloud containers) have a broken IPv6 route. Try IPv4 first.
 dns.setDefaultResultOrder("ipv4first");
 
 const PORT = process.env.PORT || 3000;
 const BASE = "https://integrate.api.nvidia.com/v1";
 const UPSTREAM = `${BASE}/chat/completions`;
 const UPSTREAM_URL = new URL(UPSTREAM);
-const IDLE_TIMEOUT_MS = 60000; // no data for 60 s = give up
+const IDLE_TIMEOUT_MS = 60000;
+const CHAT_TIMEOUT_MS = 240000;
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -26,8 +19,7 @@ const CORS = {
   "Access-Control-Max-Age": "86400",
 };
 
-// One HTTP/1.1 request to NVIDIA. Resolves with the response stream.
-function upstream(path, method, body, key) {
+function upstream(path, method, body, key, timeoutMs = IDLE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const options = {
       hostname: UPSTREAM_URL.hostname,
@@ -45,7 +37,7 @@ function upstream(path, method, body, key) {
     }
 
     const req = https.request(options, resolve);
-    req.setTimeout(IDLE_TIMEOUT_MS, () => req.destroy(new Error(`idle timeout after ${IDLE_TIMEOUT_MS / 1000} s`)));
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`idle timeout after ${timeoutMs / 1000} s`)));
     req.on("error", reject);
     if (body) req.write(body);
     req.end();
@@ -59,8 +51,37 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && req.url.startsWith("/test")) {
+    // Small chat request, made by the server itself, to test the NVIDIA key and a model.
+    const key = process.env.NVIDIA_API_KEY;
+    if (!key) {
+      res.writeHead(200, { ...CORS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "NVIDIA_API_KEY is not set in Render" }));
+      return;
+    }
+    const q = new URL(req.url, "http://x").searchParams;
+    const model = q.get("model") || "z-ai/glm-5.3-flash";
+    const started = Date.now();
+    try {
+      const up = await upstream(
+        "/v1/chat/completions",
+        "POST",
+        JSON.stringify({ model, messages: [{ role: "user", content: "Say hi in 3 words." }], max_tokens: 16 }),
+        key,
+      );
+      const parts = [];
+      for await (const chunk of up) parts.push(chunk);
+      const text = Buffer.concat(parts).toString("utf8");
+      res.writeHead(200, { ...CORS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ model, status: up.statusCode, ms: Date.now() - started, body: text.slice(0, 400) }));
+    } catch (err) {
+      res.writeHead(200, { ...CORS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ model, ms: Date.now() - started, cause: causeOf(err) }));
+    }
+    return;
+  }
+
   if (req.method === "GET" && req.url.startsWith("/debug")) {
-    // Tries to reach NVIDIA from this server, to show why a request fails.
     try {
       const up = await upstream("/v1/models", "GET", null, null);
       up.resume();
@@ -85,13 +106,10 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Read the body from Janitor.
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   let body = Buffer.concat(chunks).toString("utf8");
 
-  // Optional: keep the key on the server. Set NVIDIA_API_KEY in Render.
-  // If it is set, the key typed in Janitor is ignored.
   const serverKey = process.env.NVIDIA_API_KEY;
   const clientKey = (req.headers["authorization"] || "").replace(/^Bearer\s+/i, "").trim();
   const key = serverKey || clientKey;
@@ -102,7 +120,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Optional: force one model. Set NVIDIA_MODEL in Render.
   if (process.env.NVIDIA_MODEL) {
     try {
       const json = JSON.parse(body);
@@ -114,7 +131,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    const up = await upstream("/v1/chat/completions", "POST", body, key);
+    const up = await upstream("/v1/chat/completions", "POST", body, key, CHAT_TIMEOUT_MS);
     const headers = { ...CORS, "Content-Type": up.headers["content-type"] || "application/json" };
     res.writeHead(up.statusCode || 502, headers);
     up.on("error", (err) => {
@@ -129,7 +146,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// The real reason of a failed call is in err.cause, not in err.message.
 function causeOf(err) {
   const c = (err && err.cause) || err;
   if (!c) return "unknown error";
