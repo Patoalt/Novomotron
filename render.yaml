@@ -8,5 +8,4 @@ services:
     envVars:
       - key: NVIDIA_API_KEY
         sync: false
-      - key: NVIDIA_MODEL
-        value: nvidia/nemotron-3.5-lightning-30b-a3b
+      # Do not set NVIDIA_MODEL. Then the Model Name field in Janitor picks the model.
