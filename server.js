@@ -63,6 +63,10 @@ const WATCH_MODELS = [
   "thinkingmachines/inkling-2-small",
   "google/gemma-3-12b-it",
   "poolside/laguna-xs-2.1",
+  // Modelos de conversa, sem treino de raciocinio. Candidatos para RP.
+  "nvidia/nemotron-3.5-bolt-e4b",
+  "meta/llama-3.3-70b-instruct",
+  "mistralai/mistral-large-4-1t-a52b",
 ];
 const WATCH_EVERY_MS = 10 * 60 * 1000; // um ciclo a cada 10 minutos
 const watchState = { running: false, lastRun: 0, kimiOk: false, results: [], history: [] };
@@ -260,6 +264,9 @@ const server = http.createServer(async (req, res) => {
       "minimaxai/minimax-m3.1-flash",
       "qwen/qwen4-35b-a3b",
       "stepfun-ai/step-5-preview",
+      "nvidia/nemotron-3.5-bolt-e4b",
+      "meta/llama-3.3-70b-instruct",
+      "mistralai/mistral-large-4-1t-a52b",
     ];
     const started = Date.now();
     const results = await Promise.all(
@@ -410,32 +417,6 @@ const server = http.createServer(async (req, res) => {
 // MAX_CONTINUE = 0 turns the continuation off.
 const MAX_CONTINUE = Number(process.env.MAX_CONTINUE ?? 2);
 
-// Sometimes the model does not stop: it writes word after word with no
-// sentences (a broken loop) and keeps going. That is not an answer, and the
-// chat fills with noise. So the relay has a size limit and a check for junk.
-// MAX_REPLY_CHARS = biggest answer, in letters. 0 = no limit.
-const MAX_REPLY_CHARS = Number(process.env.MAX_REPLY_CHARS ?? 8000);
-
-// Biggest continuation, in tokens. 0 = same limit as the first request.
-const CONTINUE_TOKENS = Number(process.env.CONTINUE_TOKENS ?? 1024);
-
-// True when the end of the text is a broken loop, not normal writing.
-// Signs: one "word" with 32 or more letters, words that are too long on
-// average, or almost no spaces. Normal prose has words of about 5 letters.
-function looksBroken(text) {
-  const tail = text.slice(-2000);
-  if (!tail) return false;
-  if (/(^|\s)\S{32,}/.test(tail)) return true;
-  const spaces = (tail.match(/\s/g) || []).length;
-  if (tail.length > 400 && spaces / tail.length < 0.03) return true;
-  const words = tail.split(/\s+/).filter((w) => w.length > 0).slice(-60);
-  if (words.length >= 20) {
-    const avg = words.reduce((sum, w) => sum + w.length, 0) / words.length;
-    if (avg > 12) return true;
-  }
-  return false;
-}
-
 // Reads the answer text out of the streamed pieces, so the relay knows what
 // the model already wrote when the stream goes quiet.
 function sseTextPicker() {
@@ -472,12 +453,12 @@ function pump(up, res, isClientGone) {
     let text = "";
     let done = false;
     let idle = null;
-    const finish = (stalled, long = false) => {
+    const finish = (stalled) => {
       if (done) return;
       done = true;
       clearTimeout(idle);
-      if (stalled || long) up.destroy();
-      resolve({ text, stalled, isSSE, long });
+      if (stalled) up.destroy();
+      resolve({ text, stalled, isSSE });
     };
     const arm = () => {
       clearTimeout(idle);
@@ -491,7 +472,6 @@ function pump(up, res, isClientGone) {
         return finish(false);
       }
       text += pick(chunk);
-      if (MAX_REPLY_CHARS > 0 && text.length > MAX_REPLY_CHARS) return finish(false, true);
       arm();
     });
     up.on("end", () => finish(false));
@@ -530,22 +510,11 @@ async function relayReply(up, res, ctx) {
     const result = await pump(current, res, isClientGone);
     text += result.text;
     if (isClientGone()) return;
-    if (result.long) {
-      console.log(`Resposta sem fim util (mais de ${MAX_REPLY_CHARS} letras). Fechada.`);
-      endReply(res);
-      return;
-    }
     if (!result.stalled) {
       endReply(res);
       return;
     }
     console.log(`NVIDIA calou-se. Ja tinha ${text.length} letras.`);
-    // Do not ask for more of a broken loop. It would only add noise.
-    if (looksBroken(text)) {
-      console.log("O fim da resposta parece lixo (palavras soltas). Sem continuacao.");
-      endReply(res);
-      return;
-    }
     if (MAX_CONTINUE <= 0 || round === MAX_CONTINUE) {
       endReply(res);
       return;
@@ -601,16 +570,13 @@ function continuationBody(base, partial) {
   const json = {
     ...base2,
     stream: true,
-    // A continuation must end too. Without a size limit the model can loop.
-    max_tokens: CONTINUE_TOKENS > 0 ? CONTINUE_TOKENS : base2.max_tokens,
     messages: [
       ...base.messages,
       { role: "assistant", content: partial },
       {
         role: "user",
         content:
-          "Continua a tua ultima mensagem exactamente a partir da ultima palavra, " +
-          "no mesmo papel e no mesmo estilo. " +
+          "Continua a tua ultima mensagem exactamente a partir da ultima palavra. " +
           "Nao repitas o que ja escreveste. Nao escrevas nada sobre este pedido.",
       },
     ],
