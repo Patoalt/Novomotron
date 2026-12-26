@@ -19,6 +19,17 @@ const UPSTREAM = `${BASE}/chat/completions`;
 const UPSTREAM_URL = new URL(UPSTREAM);
 const IDLE_TIMEOUT_MS = 60000; // no data for 60 s = give up
 const CHAT_TIMEOUT_MS = 240000; // a slow model may take a while to start
+// Thinking models write long notes before the answer. In a roleplay chat those
+// notes waste minutes and derail (physics, Chinese, isotopes).
+// THINK_MODE in Render:
+//   "low"  (default) -> the model still thinks, but with a ceiling.
+//   "off"  -> the model answers with no notes at all.
+//   "full" -> old behaviour, as the model decides.
+// THINK_BUDGET = how many thinking tokens are allowed. 0 = no ceiling.
+// 2048 is a few minutes of thinking on a slow model: real reasoning, not 8 minutes.
+// Rough guide: 512 ~ 15 s, 1024 ~ 30 s, 2048 ~ 1 min, 4096 ~ 2-3 min.
+const THINK_MODE = (process.env.THINK_MODE || "low").toLowerCase();
+const THINK_BUDGET = process.env.THINK_BUDGET === undefined ? 2048 : Number(process.env.THINK_BUDGET);
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -48,6 +59,40 @@ const WATCH_MODELS = [
 ];
 const WATCH_EVERY_MS = 10 * 60 * 1000; // um ciclo a cada 10 minutos
 const watchState = { running: false, lastRun: 0, kimiOk: false, results: [], history: [] };
+
+// Builds the request bodies to try, best first. The extras are fallbacks for
+// models that do not know some of these fields.
+// NVIDIA documents these fields: reasoning_effort (low/medium/high),
+// chat_template_kwargs.enable_thinking, chat_template_kwargs.low_effort and
+// thinking_token_budget. No single model knows all of them.
+function requestBodies(raw, mode = THINK_MODE, budget = THINK_BUDGET) {
+  let json;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return [{ label: "original", body: raw }];
+  }
+  const ct = { ...(json.chat_template_kwargs || {}) };
+  const withFields = (fields) => JSON.stringify({ ...json, ...fields });
+  const list = [];
+
+  if (mode === "full") return [{ label: "original", body: raw }];
+
+  if (mode === "off") {
+    list.push({ label: "sem pensar", body: withFields({ chat_template_kwargs: { ...ct, enable_thinking: false } }) });
+  } else {
+    const short = { chat_template_kwargs: { ...ct, enable_thinking: true, low_effort: true }, reasoning_effort: "low" };
+    if (Number.isFinite(budget) && budget > 0) {
+      list.push({ label: "pensar pouco + limite", body: withFields({ ...short, thinking_token_budget: budget }) });
+    }
+    list.push({ label: "pensar pouco", body: withFields(short) });
+    list.push({ label: "low_effort", body: withFields({ chat_template_kwargs: { ...ct, enable_thinking: true, low_effort: true } }) });
+    list.push({ label: "reasoning_effort low", body: withFields({ reasoning_effort: "low" }) });
+  }
+
+  list.push({ label: "original", body: raw });
+  return list;
+}
 
 // One HTTP/1.1 request to NVIDIA. Resolves with the response stream.
 function upstream(path, method, body, key, timeoutMs = IDLE_TIMEOUT_MS) {
@@ -138,6 +183,8 @@ const server = http.createServer(async (req, res) => {
     const q = new URL(req.url, "http://x").searchParams;
     const model = q.get("model") || "z-ai/glm-5.3-flash";
     const useStream = q.get("stream") === "1";
+    const noThink = q.get("think") ? q.get("think").toLowerCase() : THINK_MODE;
+    const budget = q.get("budget") ? Number(q.get("budget")) : THINK_BUDGET;
     const started = Date.now();
     try {
       const payload = {
@@ -146,7 +193,8 @@ const server = http.createServer(async (req, res) => {
         max_tokens: 16,
       };
       if (useStream) payload.stream = true;
-      const up = await upstream("/v1/chat/completions", "POST", JSON.stringify(payload), key);
+      const first = requestBodies(JSON.stringify(payload), noThink, budget)[0];
+      const up = await upstream("/v1/chat/completions", "POST", first.body, key);
       const parts = [];
       let firstChunkMs = null;
       for await (const chunk of up) {
@@ -155,7 +203,7 @@ const server = http.createServer(async (req, res) => {
       }
       const text = Buffer.concat(parts).toString("utf8");
       res.writeHead(200, { ...CORS, "Content-Type": "application/json" });
-      res.end(JSON.stringify({ model, stream: useStream, status: up.statusCode, ms: Date.now() - started, firstChunkMs, body: text.slice(0, 400) }));
+      res.end(JSON.stringify({ model, stream: useStream, think: noThink, budget, mode: first.label, status: up.statusCode, ms: Date.now() - started, firstChunkMs, body: text.slice(0, 400) }));
     } catch (err) {
       res.writeHead(200, { ...CORS, "Content-Type": "application/json" });
       res.end(JSON.stringify({ model, ms: Date.now() - started, cause: causeOf(err) }));
@@ -283,8 +331,31 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Ask the model to think less, not zero. See THINK_MODE above.
+  const candidates = requestBodies(body);
+
   try {
-    const up = await upstream("/v1/chat/completions", "POST", body, key, CHAT_TIMEOUT_MS);
+    let up = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const last = i === candidates.length - 1;
+      up = await upstream("/v1/chat/completions", "POST", candidates[i].body, key, CHAT_TIMEOUT_MS);
+      if (up.statusCode < 400) {
+        console.log("Modo usado:", candidates[i].label);
+        break;
+      }
+      // Only a refused field is worth a second try. Other errors go straight back.
+      if (![400, 404, 422].includes(up.statusCode)) break;
+      const parts = [];
+      for await (const chunk of up) parts.push(chunk);
+      console.log("Recusado:", candidates[i].label, up.statusCode, Buffer.concat(parts).toString("utf8").slice(0, 200));
+      if (last) {
+        res.writeHead(up.statusCode, { ...CORS, "Content-Type": "application/json" });
+        res.end(Buffer.concat(parts));
+        return;
+      }
+      up = null;
+    }
+
     const headers = { ...CORS, "Content-Type": up.headers["content-type"] || "application/json" };
     res.writeHead(up.statusCode || 502, headers);
     up.on("error", (err) => {
