@@ -14,11 +14,18 @@ import dns from "node:dns";
 dns.setDefaultResultOrder("ipv4first");
 
 const PORT = process.env.PORT || 3000;
-const BASE = "https://integrate.api.nvidia.com/v1";
+const BASE = (process.env.NVIDIA_BASE || "https://integrate.api.nvidia.com/v1").replace(/\/+$/, "");
 const UPSTREAM = `${BASE}/chat/completions`;
 const UPSTREAM_URL = new URL(UPSTREAM);
-const IDLE_TIMEOUT_MS = 60000; // no data for 60 s = give up
+const transport = UPSTREAM_URL.protocol === "http:" ? http : https;
+const IDLE_TIMEOUT_MS = 60000; // no data for 60 s = give up (before the reply starts)
 const CHAT_TIMEOUT_MS = 240000; // a slow model may take a while to start
+// The reply can also stop in the middle: the model writes a few words and then
+// nothing arrives from NVIDIA. Janitor keeps the "loading" dots for minutes.
+// So if no data arrives for this long during a streamed reply, the relay closes
+// the reply in a clean way and Janitor keeps what it already got.
+// IDLE_STREAM_MS = seconds with no data before the reply is closed. Default 30 s.
+const IDLE_STREAM_MS = Number(process.env.IDLE_STREAM_MS ?? 30) * 1000;
 // Thinking models write long notes before the answer. In a roleplay chat those
 // notes waste minutes and derail (physics, Chinese, isotopes).
 // THINK_MODE in Render:
@@ -113,7 +120,8 @@ function upstream(path, method, body, key, timeoutMs = IDLE_TIMEOUT_MS) {
       options.headers["Content-Length"] = Buffer.byteLength(body);
     }
 
-    const req = https.request(options, resolve);
+    if (UPSTREAM_URL.port) options.port = UPSTREAM_URL.port;
+    const req = transport.request(options, resolve);
     req.setTimeout(timeoutMs, () => req.destroy(new Error(`idle timeout after ${timeoutMs / 1000} s`)));
     req.on("error", reject);
     if (body) req.write(body);
@@ -336,11 +344,13 @@ const server = http.createServer(async (req, res) => {
 
   try {
     let up = null;
+    let accepted = 0;
     for (let i = 0; i < candidates.length; i++) {
       const last = i === candidates.length - 1;
       up = await upstream("/v1/chat/completions", "POST", candidates[i].body, key, CHAT_TIMEOUT_MS);
       if (up.statusCode < 400) {
         console.log("Modo usado:", candidates[i].label);
+        accepted = i;
         break;
       }
       // Only a refused field is worth a second try. Other errors go straight back.
@@ -356,19 +366,263 @@ const server = http.createServer(async (req, res) => {
       up = null;
     }
 
+    const isSSE = /text\/event-stream/i.test(up.headers["content-type"] || "");
     const headers = { ...CORS, "Content-Type": up.headers["content-type"] || "application/json" };
     res.writeHead(up.statusCode || 502, headers);
-    up.on("error", (err) => {
-      console.error("Stream failed:", causeOf(err));
-      res.end();
+    if (!isSSE) {
+      pipeWithWatchdog(up, res);
+      return;
+    }
+    let base = null;
+    try {
+      base = JSON.parse(candidates[accepted].body);
+    } catch {
+      base = null;
+    }
+    await relayReply(up, res, {
+      json: base,
+      plainBody: withoutBudget(candidates[accepted].body),
+      key,
     });
-    up.pipe(res);
   } catch (err) {
     console.error("Upstream failed:", causeOf(err));
     res.writeHead(502, { ...CORS, "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Upstream failed", detail: causeOf(err) }));
   }
 });
+
+// How many times the relay asks the model to continue after a stall.
+// MAX_CONTINUE = 0 turns the continuation off.
+const MAX_CONTINUE = Number(process.env.MAX_CONTINUE ?? 2);
+
+// Reads the answer text out of the streamed pieces, so the relay knows what
+// the model already wrote when the stream goes quiet.
+function sseTextPicker() {
+  let buf = "";
+  return (chunk) => {
+    buf += chunk.toString("utf8");
+    let out = "";
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        const json = JSON.parse(data);
+        const delta = json.choices && json.choices[0] && json.choices[0].delta;
+        // Only the answer counts. The thinking notes are not the answer.
+        if (delta && typeof delta.content === "string") out += delta.content;
+      } catch {
+        // Piece of JSON split across two chunks. The next chunk completes it.
+      }
+    }
+    return out;
+  };
+}
+
+// Sends one answer from NVIDIA to the browser. Resolves when that answer ends.
+// stalled = true means NVIDIA stopped sending data for IDLE_STREAM_MS.
+function pump(up, res, isClientGone) {
+  const isSSE = /text\/event-stream/i.test(up.headers["content-type"] || "");
+  const pick = sseTextPicker();
+  return new Promise((resolve) => {
+    let text = "";
+    let done = false;
+    let idle = null;
+    const finish = (stalled) => {
+      if (done) return;
+      done = true;
+      clearTimeout(idle);
+      if (stalled) up.destroy();
+      resolve({ text, stalled, isSSE });
+    };
+    const arm = () => {
+      clearTimeout(idle);
+      if (isSSE && IDLE_STREAM_MS > 0) idle = setTimeout(() => finish(true), IDLE_STREAM_MS);
+    };
+    up.on("data", (chunk) => {
+      if (isClientGone()) return finish(false);
+      try {
+        res.write(chunk);
+      } catch {
+        return finish(false);
+      }
+      text += pick(chunk);
+      arm();
+    });
+    up.on("end", () => finish(false));
+    up.on("close", () => finish(false));
+    up.on("error", (err) => {
+      console.error("Stream failed:", causeOf(err));
+      finish(false);
+    });
+    arm();
+  });
+}
+
+// Ends the reply in a clean way, so Janitor stops loading and keeps the text.
+function endReply(res) {
+  try {
+    res.write(`data: {"id":"relay","object":"chat.completion.chunk","created":${Math.floor(Date.now() / 1000)},"model":"relay","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`);
+  } catch {
+    // The browser is already gone.
+  }
+  try {
+    res.end();
+  } catch {
+    // Already closed.
+  }
+}
+
+// Sends a reply and, if NVIDIA goes quiet in the middle, asks the model to
+// continue from the last word. The user gets the full answer, not 2 lines.
+async function relayReply(up, res, ctx) {
+  let text = "";
+  let current = up;
+  let retriedEmpty = false;
+  const isClientGone = () => res.writableEnded || res.destroyed;
+
+  for (let round = 0; round <= MAX_CONTINUE; round++) {
+    const result = await pump(current, res, isClientGone);
+    text += result.text;
+    if (isClientGone()) return;
+    if (!result.stalled) {
+      endReply(res);
+      return;
+    }
+    console.log(`NVIDIA calou-se. Ja tinha ${text.length} letras.`);
+    if (MAX_CONTINUE <= 0 || round === MAX_CONTINUE) {
+      endReply(res);
+      return;
+    }
+    // Nothing arrived yet: try the same request again, without the thinking ceiling.
+    const empty = text.trim().length === 0;
+    if (empty && retriedEmpty) {
+      endReply(res);
+      return;
+    }
+    const body = empty ? ctx.plainBody : continuationBody(ctx.json, text);
+    if (!body) {
+      endReply(res);
+      return;
+    }
+    if (empty) retriedEmpty = true;
+    try {
+      const next = await upstream("/v1/chat/completions", "POST", body, ctx.key, CHAT_TIMEOUT_MS);
+      if (next.statusCode >= 400) {
+        const parts = [];
+        for await (const chunk of next) parts.push(chunk);
+        console.log("Continuacao recusada:", next.statusCode, Buffer.concat(parts).toString("utf8").slice(0, 160));
+        endReply(res);
+        return;
+      }
+      console.log(empty ? "Repetir o pedido (sem tecto)." : "A pedir a continuacao.");
+      current = next;
+    } catch (err) {
+      console.error("Continuacao falhou:", causeOf(err));
+      endReply(res);
+      return;
+    }
+  }
+  endReply(res);
+}
+
+// The same request without the thinking ceiling, which may be what stopped the text.
+function withoutBudget(raw) {
+  try {
+    const json = JSON.parse(raw);
+    delete json.thinking_token_budget;
+    delete json.reasoning_budget;
+    return requestBodies(JSON.stringify(json), THINK_MODE, 0)[0].body;
+  } catch {
+    return raw;
+  }
+}
+
+// The request that asks the model to carry on after the last word.
+function continuationBody(base, partial) {
+  if (!base || !Array.isArray(base.messages)) return null;
+  const { thinking_token_budget, reasoning_budget, ...base2 } = base;
+  const json = {
+    ...base2,
+    stream: true,
+    messages: [
+      ...base.messages,
+      { role: "assistant", content: partial },
+      {
+        role: "user",
+        content:
+          "Continua a tua ultima mensagem exactamente a partir da ultima palavra. " +
+          "Nao repitas o que ja escreveste. Nao escrevas nada sobre este pedido.",
+      },
+    ],
+  };
+  // No thinking ceiling here: it may be the reason the answer stopped.
+  return withoutBudget(JSON.stringify(json));
+}
+
+// Old single-answer pass-through, kept for the non-streamed case.
+function pipeWithWatchdog(up, res) {
+  const isSSE = /text\/event-stream/i.test(up.headers["content-type"] || "");
+  const started = Date.now();
+  let bytes = 0;
+  let done = false;
+  let idle = null;
+
+  const stop = () => {
+    clearTimeout(idle);
+    idle = null;
+  };
+
+  const finish = (why) => {
+    if (done) return;
+    done = true;
+    stop();
+    console.log("Fim da resposta:", why, `${bytes} bytes em ${Date.now() - started} ms`);
+    if (isSSE) {
+      // A proper ending, so Janitor stops the loading dots and keeps the text.
+      try {
+        res.write(`data: {"id":"relay","object":"chat.completion.chunk","created":${Math.floor(Date.now() / 1000)},"model":"relay","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`);
+      } catch {
+        // The browser is already gone.
+      }
+    }
+    try {
+      res.end();
+    } catch {
+      // Already closed.
+    }
+    up.destroy();
+  };
+
+  const arm = () => {
+    stop();
+    if (!isSSE || !(IDLE_STREAM_MS > 0)) return;
+    idle = setTimeout(() => finish(`NVIDIA calou-se ${IDLE_STREAM_MS / 1000} s`), IDLE_STREAM_MS);
+  };
+
+  up.on("data", (chunk) => {
+    bytes += chunk.length;
+    arm();
+  });
+  up.on("end", () => finish("fim normal"));
+  up.on("close", () => finish("ligacao fechada"));
+  up.on("error", (err) => {
+    console.error("Stream failed:", causeOf(err));
+    finish("erro");
+  });
+  res.on("close", () => {
+    if (done) return;
+    done = true;
+    stop();
+    up.destroy();
+  });
+
+  arm();
+  up.pipe(res, { end: false });
+}
 
 // The real reason of a failed call is in err.cause, not in err.message.
 function causeOf(err) {
