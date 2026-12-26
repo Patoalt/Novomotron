@@ -40,14 +40,18 @@ const THINK_MODE = (process.env.THINK_MODE || "off").toLowerCase();
 
 // Wait this long for NVIDIA to start the answer. Default 240 s.
 const FIRST_BYTE_MS = Number(process.env.FIRST_BYTE_MS ?? 240) * 1000;
+// Wait this long for the first visible text in a streamed answer. Default 120 s.
+// A stream with no text (only thinking) shows as "No response from bot" in Janitor.
+const FIRST_CONTENT_MS = Number(process.env.FIRST_CONTENT_MS ?? 120) * 1000;
 // If a streamed reply sends nothing for this long, close it cleanly.
 // Default 90 s. Janitor keeps the text it already got. No continuation is added.
 const IDLE_STREAM_MS = Number(process.env.IDLE_STREAM_MS ?? 90) * 1000;
 
 // Janitor sends a small max_tokens (often 300). That hard limit makes the model
 // stop after a few lines, and no prompt can beat it. Raise it to at least this
-// value. Set MIN_MAX_TOKENS=0 to turn this off.
-const MIN_MAX_TOKENS = Number(process.env.MIN_MAX_TOKENS ?? 1600);
+// value. A reasoning model also spends this budget on thinking, so 4096 gives
+// room for thinking plus the answer. Set MIN_MAX_TOKENS=0 to turn this off.
+const MIN_MAX_TOKENS = Number(process.env.MIN_MAX_TOKENS ?? 4096);
 
 // Returns the body with max_tokens raised to MIN_MAX_TOKENS when it is smaller
 // or missing. Otherwise returns the body unchanged.
@@ -185,9 +189,53 @@ function doneScanner() {
   };
 }
 
+// Waits for the first visible text ("content") in a streamed reply.
+// Reasoning-only streams (delta.reasoning_content) have no "content" and look
+// empty to Janitor ("No response from bot"). On a stream with no text we return
+// hasContent=false, so the caller can try the next mode.
+function peekStream(up, timeoutMs) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let bytes = 0;
+    let contentSeen = false;
+    let finish = null;
+    let tail = "";
+    let done = false;
+    let timer = null;
+
+    const stop = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      up.off("data", onData);
+      up.off("end", stop);
+      up.off("close", stop);
+      up.off("error", stop);
+      up.pause();
+      resolve({ chunks, hasContent: contentSeen, bytes, finish });
+    };
+    const onData = (chunk) => {
+      chunks.push(chunk);
+      bytes += chunk.length;
+      const text = chunk.toString("utf8");
+      tail = (tail + text).slice(-256);
+      const m = tail.match(/"finish_reason"\s*:\s*"([^"]+)"/);
+      if (m) finish = m[1];
+      if (/"content"\s*:\s*"[^"]/.test(tail)) contentSeen = true;
+      if (contentSeen || /data: \[DONE\]/.test(text)) stop();
+    };
+    up.on("data", onData);
+    up.on("end", stop);
+    up.on("close", stop);
+    up.on("error", stop);
+    timer = setTimeout(stop, timeoutMs);
+  });
+}
+
 // Sends one streamed answer from NVIDIA to the browser, byte for byte.
 // Resolves when the answer is over. Never asks for a continuation.
-function streamReply(up, res) {
+// buffered = chunks already read by peekStream, sent first.
+function streamReply(up, res, buffered = []) {
   res.writeHead(up.statusCode || 502, {
     ...CORS,
     "Content-Type": up.headers["content-type"] || "application/json",
@@ -200,6 +248,7 @@ function streamReply(up, res) {
     let sawDone = false;
     let bytes = 0;
     let seenFinish = null;
+    let contentSeen = false;
     let tail = "";
     const started = Date.now();
     const scan = doneScanner();
@@ -225,9 +274,13 @@ function streamReply(up, res) {
       }
       const note = seenFinish ? ` finish_reason=${seenFinish}` : "";
       console.log("Fim da resposta:", why, `${bytes} bytes em ${Date.now() - started} ms${note}`);
-      if (seenFinish === "length") {
+      if (!contentSeen) {
         console.warn(
-          `A resposta parou pelo limite de tokens (finish_reason=length). Aumenta o max_tokens no Janitor ou define MIN_MAX_TOKENS no Render (valor atual: ${MIN_MAX_TOKENS}).`
+          "A resposta nao teve texto visivel (so pensamento ou vazia). O Janitor mostra \"No response from bot\" neste caso. Usa outro modelo ou define THINK_MODE=keep."
+        );
+      } else if (seenFinish === "length") {
+        console.warn(
+          `A resposta parou pelo limite de tokens (finish_reason=length) com max_tokens=${MIN_MAX_TOKENS}. Se o modo usado foi "original", o modelo gastou parte do limite a pensar. Poe THINK_MODE=off, usa outro modelo, ou sobe MIN_MAX_TOKENS no Render.`
         );
       }
       resolve();
@@ -240,13 +293,14 @@ function streamReply(up, res) {
       }
     };
 
-    up.on("data", (chunk) => {
+    const handleChunk = (chunk) => {
       if (clientGone()) return finish("cliente fechou");
       bytes += chunk.length;
       const text = chunk.toString("utf8");
       tail = (tail + text).slice(-256);
       const m = tail.match(/"finish_reason"\s*:\s*"([^"]+)"/);
       if (m) seenFinish = m[1];
+      if (/"content"\s*:\s*"[^"]/.test(tail)) contentSeen = true;
       if (scan(chunk)) sawDone = true;
       try {
         res.write(chunk);
@@ -254,7 +308,9 @@ function streamReply(up, res) {
         return finish("erro a escrever");
       }
       arm();
-    });
+    };
+
+    up.on("data", handleChunk);
     up.on("end", () => finish("fim normal"));
     up.on("close", () => finish("ligacao fechada"));
     up.on("error", (err) => {
@@ -264,6 +320,8 @@ function streamReply(up, res) {
     res.on("close", () => {
       if (!done) finish("cliente fechou");
     });
+    for (const c of buffered) handleChunk(c);
+    up.resume();
     arm();
   });
 }
@@ -553,32 +611,56 @@ const server = http.createServer(async (req, res) => {
 
   const candidates = candidatesFor(body);
   try {
-    let up = null;
-    let used = null;
+    let chosen = null;
     for (let i = 0; i < candidates.length; i++) {
       const r = await upstream(UPSTREAM_PATH, "POST", candidates[i].body, key);
-      if (r.statusCode < 400) {
-        up = r;
-        used = candidates[i];
-        break;
+      if (r.statusCode >= 400) {
+        const errText = await readAll(r);
+        const isLast = i === candidates.length - 1;
+        if (!isLast && [400, 404, 422].includes(r.statusCode)) {
+          console.log("Recusado:", candidates[i].label, r.statusCode, errText.slice(0, 200));
+          continue;
+        }
+        res.writeHead(r.statusCode, { ...CORS, "Content-Type": r.headers["content-type"] || "application/json" });
+        res.end(errText);
+        return;
       }
-      const errText = await readAll(r);
-      const isLast = i === candidates.length - 1;
-      if (!isLast && [400, 404, 422].includes(r.statusCode)) {
-        console.log("Recusado:", candidates[i].label, r.statusCode, errText.slice(0, 200));
+      const ct = r.headers["content-type"] || "application/json";
+      if (/text\/event-stream/i.test(ct)) {
+        const peek = await peekStream(r, FIRST_CONTENT_MS);
+        if (peek.hasContent) {
+          chosen = { up: r, used: candidates[i], sse: true, buffered: peek.chunks };
+          break;
+        }
+        console.warn(
+          "Stream sem texto visivel:",
+          candidates[i].label,
+          `(${peek.bytes} bytes, finish_reason=${peek.finish || "?"}). A tentar o proximo modo.`
+        );
+        r.destroy();
         continue;
       }
-      res.writeHead(r.statusCode, { ...CORS, "Content-Type": r.headers["content-type"] || "application/json" });
-      res.end(errText);
+      chosen = { up: r, used: candidates[i], sse: false, buffered: [] };
+      break;
+    }
+
+    if (!chosen) {
+      res.writeHead(502, { ...CORS, "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "No response from bot",
+          detail:
+            "NVIDIA sent a stream with no text content (thinking only or empty). Try another model, or set THINK_MODE=keep.",
+        })
+      );
       return;
     }
 
-    console.log("Modo usado:", used.label);
-    const ct = up.headers["content-type"] || "application/json";
-    if (/text\/event-stream/i.test(ct)) {
-      await streamReply(up, res);
+    console.log("Modo usado:", chosen.used.label);
+    if (chosen.sse) {
+      await streamReply(chosen.up, chosen.res, chosen.buffered);
     } else {
-      await pipeJson(up, res);
+      await pipeJson(chosen.up, chosen.res);
     }
   } catch (err) {
     console.error("Upstream failed:", causeOf(err));
