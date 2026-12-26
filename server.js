@@ -47,14 +47,16 @@ const FIRST_CONTENT_MS = Number(process.env.FIRST_CONTENT_MS ?? 120) * 1000;
 // Default 90 s. Janitor keeps the text it already got. No continuation is added.
 const IDLE_STREAM_MS = Number(process.env.IDLE_STREAM_MS ?? 90) * 1000;
 
-// Janitor sends a small max_tokens (often 300). That hard limit makes the model
+// Janitor sometimes sends a small max_tokens (often 300). That hard limit makes the model
 // stop after a few lines, and no prompt can beat it. Raise it to at least this
-// value. A reasoning model also spends this budget on thinking, so 4096 gives
-// room for thinking plus the answer. Set MIN_MAX_TOKENS=0 to turn this off.
+// value. When Janitor sends no max_tokens, leave it out: the model uses its own
+// default (16384 for nemotron-3.5-super-vl). A reasoning model shares this
+// budget between thinking and the answer. Set MIN_MAX_TOKENS=0 to turn this off.
 const MIN_MAX_TOKENS = Number(process.env.MIN_MAX_TOKENS ?? 4096);
 
-// Returns the body with max_tokens raised to MIN_MAX_TOKENS when it is smaller
-// or missing. Otherwise returns the body unchanged.
+// Returns the body with max_tokens raised to MIN_MAX_TOKENS when Janitor sent a
+// smaller value. A missing max_tokens stays missing. Otherwise returns the body
+// unchanged.
 function withMinMaxTokens(raw) {
   if (!(MIN_MAX_TOKENS > 0)) return raw;
   let json;
@@ -65,7 +67,8 @@ function withMinMaxTokens(raw) {
   }
   if (!json || typeof json !== "object") return raw;
   const cur = Number(json.max_tokens);
-  if (Number.isFinite(cur) && cur >= MIN_MAX_TOKENS) return raw;
+  if (!Number.isFinite(cur) || cur <= 0) return raw;
+  if (cur >= MIN_MAX_TOKENS) return raw;
   json.max_tokens = MIN_MAX_TOKENS;
   return JSON.stringify(json);
 }
@@ -108,7 +111,13 @@ function withThinkOff(raw) {
   const ct = { ...(json.chat_template_kwargs || {}) };
   if (ct.enable_thinking === false) return null;
   ct.enable_thinking = false;
-  return JSON.stringify({ ...json, chat_template_kwargs: ct });
+  const out = { ...json, chat_template_kwargs: ct };
+  // Nemotron 3.x also has a top-level reasoning_effort field. "none" turns
+  // thinking off. Only add it when Janitor did not send its own value.
+  if (/nemotron-3/i.test(json.model || "") && json.reasoning_effort === undefined) {
+    out.reasoning_effort = "none";
+  }
+  return JSON.stringify(out);
 }
 
 // The requests to try, best first. Only two at most: "sem pensar" and the original.
@@ -577,7 +586,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Raise a small or missing max_tokens so the answer has room to finish.
+  // Raise a small max_tokens so the answer has room to finish.
   let maxTokensNote = "(nao enviado)";
   try {
     const j = JSON.parse(body);
@@ -587,7 +596,7 @@ const server = http.createServer(async (req, res) => {
       body = fixed;
       maxTokensNote = `${before} -> ${MIN_MAX_TOKENS}`;
     } else {
-      maxTokensNote = `${before}`;
+      maxTokensNote = `${before}` + (j.max_tokens ? "" : " (usa o valor do modelo)");
     }
   } catch {
     // Body is not JSON; send it unchanged.
@@ -610,6 +619,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   const candidates = candidatesFor(body);
+  console.log("THINK_MODE=", THINK_MODE, "| modos a tentar:", candidates.map((c) => c.label).join(" -> "));
   try {
     let chosen = null;
     for (let i = 0; i < candidates.length; i++) {
@@ -635,7 +645,8 @@ const server = http.createServer(async (req, res) => {
         console.warn(
           "Stream sem texto visivel:",
           candidates[i].label,
-          `(${peek.bytes} bytes, finish_reason=${peek.finish || "?"}). A tentar o proximo modo.`
+          `(${peek.bytes} bytes, finish_reason=${peek.finish || "?"}).` +
+            (i < candidates.length - 1 ? " A tentar o proximo modo." : "")
         );
         r.destroy();
         continue;
@@ -649,8 +660,8 @@ const server = http.createServer(async (req, res) => {
       res.end(
         JSON.stringify({
           error: "No response from bot",
-          detail:
-            "NVIDIA sent a stream with no text content (thinking only or empty). Try another model, or set THINK_MODE=keep.",
+          detail: `NVIDIA sent a stream with no text content (thinking only or empty). Tried: ${candidates.map((c) => c.label).join(", ")}. THINK_MODE=${THINK_MODE}. Try another model, or set THINK_MODE=keep.`,
+          model: (() => { try { return JSON.parse(body).model; } catch { return undefined; } })(),
         })
       );
       return;
