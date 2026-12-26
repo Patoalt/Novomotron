@@ -28,6 +28,7 @@ function upstream(path, method, body, key, timeoutMs = IDLE_TIMEOUT_MS) {
       headers: {
         Accept: "text/event-stream, application/json",
         "Accept-Encoding": "identity",
+        "User-Agent": "nemotron-janitor-proxy/1.1",
       },
     };
     if (key) options.headers.Authorization = `Bearer ${key}`;
@@ -61,19 +62,25 @@ const server = http.createServer(async (req, res) => {
     }
     const q = new URL(req.url, "http://x").searchParams;
     const model = q.get("model") || "z-ai/glm-5.3-flash";
+    const useStream = q.get("stream") === "1";
     const started = Date.now();
     try {
-      const up = await upstream(
-        "/v1/chat/completions",
-        "POST",
-        JSON.stringify({ model, messages: [{ role: "user", content: "Say hi in 3 words." }], max_tokens: 16 }),
-        key,
-      );
+      const payload = {
+        model,
+        messages: [{ role: "user", content: "Say hi in 3 words." }],
+        max_tokens: 16,
+      };
+      if (useStream) payload.stream = true;
+      const up = await upstream("/v1/chat/completions", "POST", JSON.stringify(payload), key);
       const parts = [];
-      for await (const chunk of up) parts.push(chunk);
+      let firstChunkMs = null;
+      for await (const chunk of up) {
+        if (firstChunkMs === null) firstChunkMs = Date.now() - started;
+        parts.push(chunk);
+      }
       const text = Buffer.concat(parts).toString("utf8");
       res.writeHead(200, { ...CORS, "Content-Type": "application/json" });
-      res.end(JSON.stringify({ model, status: up.statusCode, ms: Date.now() - started, body: text.slice(0, 400) }));
+      res.end(JSON.stringify({ model, stream: useStream, status: up.statusCode, ms: Date.now() - started, firstChunkMs, body: text.slice(0, 400) }));
     } catch (err) {
       res.writeHead(200, { ...CORS, "Content-Type": "application/json" });
       res.end(JSON.stringify({ model, ms: Date.now() - started, cause: causeOf(err) }));
